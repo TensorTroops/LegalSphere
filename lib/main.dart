@@ -90,7 +90,37 @@ String _cleanResponseInIsolate(String response) {
       .replaceAll(RegExp(r'^[:\-\s]+$', multiLine: true), '')
       .replaceAll(RegExp(r'\n{3,}'), '\n\n')
       .replaceAll(RegExp(r' {2,}'), ' ')
+      // Remove placeholder patterns like $1, $2, [X], [Y], etc.
+      .replaceAll(RegExp(r'\$\d+'), 'Section')
+      .replaceAll(RegExp(r'\[X\]|\[Y\]|\[Z\]|\[Number\]', caseSensitive: false), '')
       .trim();
+}
+
+// Extract section numbers from matching laws and inject into response if missing
+String _injectSectionNumbers(String response, String matchingLaws) {
+  // Extract all section numbers from matching laws
+  final sectionPattern = RegExp(r'BNS Section Number:\s*(Sec\.\s*\d+)', multiLine: true);
+  final matches = sectionPattern.allMatches(matchingLaws);
+  final sections = matches.map((m) => m.group(1)!).toList();
+  
+  if (sections.isEmpty) return response;
+  
+  // Replace "- Section -" or "- Section" with actual section numbers
+  var result = response;
+  int sectionIndex = 0;
+  
+  // Pattern to find "- Section -" or "- Section" at the start of applicable laws section
+  final replacementPattern = RegExp(r'^(\s*-\s*)Section(\s*-)', multiLine: true);
+  result = result.replaceAllMapped(replacementPattern, (match) {
+    if (sectionIndex < sections.length) {
+      final section = sections[sectionIndex];
+      sectionIndex++;
+      return '${match.group(1)}$section${match.group(2)}';
+    }
+    return match.group(0)!;
+  });
+  
+  return result;
 }
 
 Future<void> main() async {
@@ -453,46 +483,65 @@ class _ChatScreenState extends State<ChatScreen> {
     String combinedPrompt = extractedText.isNotEmpty
         ? "$extractedText $translatedPrompt"
         : translatedPrompt;
+    
+    // If image analysis exists, prepend it for better context
+    String fullContext = extractedText.isNotEmpty 
+        ? "IMAGE ANALYSIS:\n$extractedText\n\nUSER QUERY: $translatedPrompt"
+        : translatedPrompt;
 
     // Find the best match document using cosine similarity
-    final bestMatch = await _getBestMatchingDocument(combinedPrompt);
+    final bestMatch = await _getBestMatchingDocument(fullContext);
 
 
     final customInstr = '''
-    You are a concise legal advisor. Provide SHORT, actionable guidance using ONLY the matching laws provided below.
+    You are a legal advisor specializing in women's safety and Indian law. Analyze the situation and provide guidance using the matching laws below.
 
-    CRITICAL RULES:
-    - Keep response under 200 words
-    - Use ONLY laws from "Matching laws" section - DO NOT add other sections
-    - Simple text only, NO special characters
-    - Use dashes (-) for bullets
+    CRITICAL INSTRUCTION FOR SECTION NUMBERS:
+    - Each matching law below has a line "BNS Section Number: Sec. XX"
+    - You MUST copy that EXACT text (e.g., "Sec. 74", "Sec. 351") into your response
+    - DO NOT write just "Section" - you must include the number
+    - Look for the line that says "BNS Section Number:" and copy what comes after it
 
-    Provide ONLY:
+    EXAMPLE OF CORRECT FORMAT:
+    If matching law says "BNS Section Number: Sec. 74", your response should say:
+    "- Sec. 74 - Assault or use of criminal force..."
     
-    1. APPLICABLE LAWS (2-3 sections max from matching laws):
-       - Section name and brief description
-       - Punishment (one line each)
+    If matching law says "BNS Section Number: Sec. 351", your response should say:
+    "- Sec. 351 - Criminal intimidation..."
+
+    FORMAT YOUR RESPONSE:
+    
+    1. APPLICABLE LAWS
+    
+    - [Write the exact BNS section number here, like Sec. 74] - [Brief description]
+    - Punishment: [Punishment details]
+    
+    - [Write the exact BNS section number here, like Sec. 351] - [Brief description]  
+    - Punishment: [Punishment details]
+    
+    2. FILE COMPLAINT
+    
+    - Go to nearest police station or women's cell
+    - File FIR with incident details
+    - Preserve evidence (photos, messages, witnesses)
+    
+    3. HELPLINES
+    
+    - Women Helpline: 181
+    - Police: 112
+    - NCW: 1091
+    - Tamil Nadu Women Helpline: 1098
       
-    2. FILE COMPLAINT:
-       - Go to nearest police station or women's cell
-       - File FIR with incident details
-      
-    3. HELPLINES:
-       - Women Helpline: 181
-       - Police: 112
-       - NCW: 1091
-      
-    Be brief and direct. Use matching laws provided below.''';
+    REMEMBER: Copy the section numbers EXACTLY as shown in "BNS Section Number:" lines below. Do not skip the numbers!''';
 
 
     final inputToGemini = '''
     
     $customInstr
-        
-    Current Scenario:
-    $combinedPrompt
     
-    Matching laws:
+    ${extractedText.isNotEmpty ? '--- IMAGE ANALYSIS ---\n$extractedText\n\n--- USER QUESTION ---\n$translatedPrompt\n' : '--- USER QUESTION ---\n$translatedPrompt\n'}
+    
+    --- MATCHING LAWS ---
     $bestMatch
     ''';
 
@@ -500,10 +549,13 @@ class _ChatScreenState extends State<ChatScreen> {
 
     // Comprehensive markdown and formatting cleanup (in isolate)
     final cleanedResponse = await compute(_cleanResponseInIsolate, response);
+    
+    // Inject section numbers if they're missing
+    final responseWithSections = _injectSectionNumbers(cleanedResponse, bestMatch);
 
     final finalResponse = sourceLanguage != 'en'
-        ? await translateText(cleanedResponse, sourceLanguage)
-        : cleanedResponse;
+        ? await translateText(responseWithSections, sourceLanguage)
+        : responseWithSections;
 
     setState(() {
       _messages.removeLast();
@@ -514,7 +566,7 @@ class _ChatScreenState extends State<ChatScreen> {
         'sender': 'bot',
         'text': finalResponse,
         'language': sourceLanguage,
-        'cleanedText': cleanedResponse, // Store cleaned English version for TTS
+        'cleanedText': responseWithSections, // Store cleaned English version for TTS
       });
     });
 
@@ -541,35 +593,22 @@ class _ChatScreenState extends State<ChatScreen> {
     try {
       final result = await Gemini.instance.textAndImage(
         text: '''
-        Analyze the given image to determine if it depicts a situation involving harassment, assault, or any scenario that compromises a woman's security or personal safety. Ensure the output is specific and descriptive, suitable for retrieving relevant laws or resources using the RAG model. Follow these steps:
-
-        Detection and Context:
+        Analyze this image to identify if it shows any form of violence, harassment, assault, or threatening situation affecting women's safety.
         
-        Analyze the image for visual cues indicating harassment, assault, or a violation of personal safety.
-        Focus on body language, facial expressions, gestures, and physical dynamics to determine the nature of the situation.
-        Output Requirements (if harassment or insecurity is detected):
+        Provide a clear, factual description in this EXACT format:
         
-        Category: Classify the scenario into one of the following categories: Assault, Harassment, Sexual Abuse, Eve-Teasing, or Coercion.
-        Description: Provide a detailed and concise explanation of the scene, focusing on:
-        The emotions and physical state of the woman (e.g., fear, distress, helplessness).
-        The nature of the act (e.g., forceful actions, invasion of personal space).
-        The dynamics between the individuals involved (e.g., controlling, aggressive, inappropriate).
-        Avoid unnecessary or irrelevant details while ensuring clarity about the victim's insecurity.
-        General Description (if no harassment/insecurity is detected):
+        SITUATION: [Describe what is visible - physical actions, gestures, body language, expressions]
         
-        If the image does not depict harassment or insecurity, provide a brief, general description of the image.
-        Do not attempt to force a category or include unwarranted inferences.
-        Key Guidelines:
+        ASSESSMENT: [State if this appears to be: Physical Assault, Sexual Harassment, Verbal Abuse, Threatening Behavior, Stalking, Domestic Violence, or None]
         
-        Avoid assumptions beyond what is clearly visible in the image.
-        Include information about clothing only if it contributes directly to the context of harassment or insecurity.
-        The output must prioritize women's security and clearly identify scenarios requiring legal assistance.
-        Output Format:
+        CONCERN LEVEL: [High/Medium/Low/None]
         
-        Category: [Choose from Assault, Harassment, Sexual Abuse, Eve-Teasing, Coercion; leave blank for non-harassment images.]
-        Description: [Detailed description emphasizing emotions, circumstances, and women's insecurity. For non-harassment images, provide a simple and general description.]
-
-        ''', // Replace with your fixed text prompt
+        KEY INDICATORS: [List specific visible signs like: distress on face, defensive posture, aggressive gesture, invasion of personal space, etc.]
+        
+        SUGGESTED LEGAL CATEGORY: [If applicable: assault, harassment, sexual abuse, criminal intimidation, domestic violence, or state "General inquiry" if no threat detected]
+        
+        Keep descriptions factual and focused on visible evidence. Do not make assumptions beyond what is clearly shown.
+        ''',
         images: [image.readAsBytesSync()],
       );
       var temp = result?.content?.parts?.last;
@@ -699,12 +738,15 @@ class _ChatScreenState extends State<ChatScreen> {
 
       // Format the results
       final StringBuffer result = StringBuffer();
+      int lawNumber = 1;
       for (var match in topMatches) {
         final doc = filteredDocuments[match.key];
-        result.writeln('Section: ${doc['Section in BNS']}');
+        result.writeln('LAW $lawNumber:');
+        result.writeln('BNS Section Number: ${doc['Section in BNS']}');
         result.writeln('Description: ${doc['Description']}');
         result.writeln('IPC Equivalent: ${doc['Section in IPC']}');
         result.writeln('---');
+        lawNumber++;
       }
 
       return result.isEmpty
