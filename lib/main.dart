@@ -301,14 +301,37 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _initializeApp() async {
+    // Request microphone permissions first
+    await requestPermissions();
+    
     // Initialize FREE speech-to-text service
     try {
       _speechEnabled = await _speechToText.initialize(
-        onError: (error) => print('Speech recognition error: $error'),
-        onStatus: (status) => print('Speech recognition status: $status'),
+        onError: (error) {
+          print('❌ Speech recognition error: $error');
+          // Show user-friendly message for timeout errors
+          if (error.errorMsg.contains('timeout')) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Voice input timeout - emulator mic quality issue. Please type your query instead or test on a real device.'),
+                    duration: Duration(seconds: 4),
+                  ),
+                );
+              }
+            });
+          }
+        },
+        onStatus: (status) => print('📊 Speech status: $status'),
       );
       if (_speechEnabled) {
         print('✅ Speech-to-Text initialized (FREE - no API key needed)');
+        // Check available locales
+        final locales = await _speechToText.locales();
+        print('📍 Available locales: ${locales.length}');
+      } else {
+        print('❌ Speech-to-Text not available on this device');
       }
     } catch (e) {
       print('⚠️ Speech-to-Text initialization failed: $e');
@@ -790,27 +813,86 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _startRecording() async {
     if (!_speechEnabled) {
-      print('Speech recognition not available');
+      print('❌ Speech recognition not available');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Speech recognition not available on this device')),
+      );
       return;
     }
 
-    if (await _record.hasPermission()) {
-      setState(() {
-        isRecording = true;
-        _controller.text = ''; // Clear previous text
-      });
+    // Check microphone permission
+    final micStatus = await Permission.microphone.status;
+    if (!micStatus.isGranted) {
+      print('❌ Microphone permission not granted');
+      final result = await Permission.microphone.request();
+      if (!result.isGranted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Microphone permission required for voice input')),
+        );
+        return;
+      }
+      print('✅ Microphone permission granted');
+    }
 
-      // Start live speech recognition
+    setState(() {
+      isRecording = true;
+      _controller.text = ''; // Clear previous text
+    });
+
+    // Start live speech recognition
+    try {
+      // Get available locales and use the first available one
+      final locales = await _speechToText.locales();
+      String? localeId;
+      
+      if (locales.isNotEmpty) {
+        // Try to find English locale first
+        final enLocale = locales.firstWhere(
+          (locale) => locale.localeId.startsWith('en'),
+          orElse: () => locales.first,
+        );
+        localeId = enLocale.localeId;
+        print('🌐 Using locale: $localeId');
+      }
+
+      print('🎤 Starting to listen... Speak clearly into the microphone');
       await _speechToText.listen(
         onResult: (result) {
+          print('🎤 Got result - Final: ${result.finalResult}, Words: "${result.recognizedWords}"');
           setState(() {
             _controller.text = result.recognizedWords;
           });
+          if (result.recognizedWords.isNotEmpty) {
+            print('✅ Updated text field: "${result.recognizedWords}"');
+          }
         },
-        listenFor: Duration(seconds: 30),
-        pauseFor: Duration(seconds: 3),
+        localeId: localeId,
+        listenFor: const Duration(seconds: 60), // Increased from 30
+        pauseFor: const Duration(seconds: 5), // Increased from 3 to allow longer pauses
         partialResults: true,
-        listenMode: stt.ListenMode.confirmation,
+        onSoundLevelChange: (level) {
+          // Show sound level feedback
+          if (level > 0.1) {
+            print('🔊 Sound detected: $level');
+          }
+        },
+        listenMode: stt.ListenMode.dictation, // Changed from confirmation to dictation
+        cancelOnError: false, // Don't cancel on errors
+        listenOptions: stt.SpeechListenOptions(
+          onDevice: false, // Use online recognition for better accuracy
+          listenMode: stt.ListenMode.dictation,
+          cancelOnError: false,
+        ),
+      );
+      
+      print('✅ Speech recognition started - speak now!');
+    } catch (e) {
+      print('❌ Error starting speech recognition: $e');
+      setState(() {
+        isRecording = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error: $e')),
       );
     }
   }
