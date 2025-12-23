@@ -43,3 +43,7 @@ app.*.map.json
 /android/app/debug
 /android/app/profile
 /android/app/release
+linux/
+.env
+.github/copilot-instructions.md
+macos/

@@ -1,43 +1,124 @@
 // ignore_for_file: deprecated_member_use, empty_catches
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart'; // For compute()
 import 'package:flutter_native_splash/flutter_native_splash.dart';
-import 'package:google_speech/google_speech.dart' as googleSpeech;
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:image_picker/image_picker.dart';
 import 'dart:convert';
 import 'dart:io';
-import 'package:path_provider/path_provider.dart';
 import 'package:flutter_gemini/flutter_gemini.dart';
 import 'dart:math';
-import 'package:google_cloud_translation/google_cloud_translation.dart';
-import 'package:google_speech/speech_client_authenticator.dart';
+import 'package:translator/translator.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
-import 'package:cloud_text_to_speech/cloud_text_to_speech.dart';
+import 'package:flutter_tts/flutter_tts.dart';
 import 'package:audioplayers/audioplayers.dart';
-import 'package:http/http.dart' as http;
 import 'dart:async';
-import 'package:flutter/material.dart';
-import 'package:record/record.dart';
-import 'package:path_provider/path_provider.dart';
-import 'package:audioplayers/audioplayers.dart';
-import 'package:permission_handler/permission_handler.dart';
-import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 
-AudioPlayer _audioPlayer = AudioPlayer();
-int? _currentlyPlayingIndex; // Track which audio is playing
-bool _isPlaying = false; // Track playback state
+// Isolate helper functions (must be top-level)
+List<Map<String, dynamic>> _parseJsonInIsolate(String jsonString) {
+  final parsed = json.decode(jsonString) as List;
+  return parsed.map((item) => item as Map<String, dynamic>).toList();
+}
 
+// Cosine similarity computation in isolate
+Map<String, dynamic> _computeSimilaritiesInIsolate(Map<String, dynamic> params) {
+  final queryVector = params['queryVector'] as List<num>;
+  final documentVectors = params['documentVectors'] as List<List<num>>;
+  
+  double _cosineSimilarity(List<num> vec1, List<num> vec2) {
+    double dotProduct = 0.0;
+    double normA = 0.0;
+    double normB = 0.0;
 
+    for (int i = 0; i < vec1.length; i++) {
+      dotProduct += vec1[i] * vec2[i];
+      normA += vec1[i] * vec1[i];
+      normB += vec2[i] * vec2[i];
+    }
 
-void main() {
-  // Initialize Gemini with the API key
-  Gemini.init(apiKey: 'YOUR_GEMINI_API_KEY');
+    normA = sqrt(normA);
+    normB = sqrt(normB);
 
-  runApp(const MyApp());
+    if (normA == 0.0 || normB == 0.0) return 0.0;
+    return dotProduct / (normA * normB);
+  }
+  
+  double highestSimilarity = -10000;
+  double sHighestsimilarity = -10000;
+  int bestMatchIndex = -1;
+  int sBestmatchindex = -1;
+  int tBestmatchindex = -1;
 
+  for (int i = 0; i < documentVectors.length; i++) {
+    if (documentVectors[i].isEmpty) continue;
+    
+    double similarity = _cosineSimilarity(queryVector, documentVectors[i]);
+    if (similarity > highestSimilarity) {
+      sHighestsimilarity = highestSimilarity;
+      highestSimilarity = similarity;
+      tBestmatchindex = sBestmatchindex;
+      sBestmatchindex = bestMatchIndex;
+      bestMatchIndex = i;
+    } else if (similarity > sHighestsimilarity) {
+      sHighestsimilarity = similarity;
+      tBestmatchindex = sBestmatchindex;
+      sBestmatchindex = i;
+    }
+  }
+
+  return {
+    'bestMatchIndex': bestMatchIndex,
+    'sBestmatchindex': sBestmatchindex,
+    'tBestmatchindex': tBestmatchindex,
+  };
+}
+
+// Regex cleaning in isolate
+String _cleanResponseInIsolate(String response) {
+  return response
+      .replaceAll(RegExp(r'\*\*\*(.+?)\*\*\*'), r'$1')
+      .replaceAll(RegExp(r'\*\*(.+?)\*\*'), r'$1')
+      .replaceAll(RegExp(r'\*(.+?)\*'), r'$1')
+      .replaceAll(RegExp(r'__(.+?)__'), r'$1')
+      .replaceAll(RegExp(r'_(.+?)_'), r'$1')
+      .replaceAll(RegExp(r'^#{1,6}\s+', multiLine: true), '')
+      .replaceAll(RegExp(r'^[-*_]{3,}\s*$', multiLine: true), '')
+      .replaceAll(RegExp(r'\|'), '')
+      .replaceAll(RegExp(r'^[:\-\s]+$', multiLine: true), '')
+      .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+      .replaceAll(RegExp(r' {2,}'), ' ')
+      .trim();
+}
+
+Future<void> main() async {
   WidgetsBinding widgetsBinding = WidgetsFlutterBinding.ensureInitialized();
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
+  
+  // Load environment variables
+  try {
+    await dotenv.load(fileName: ".env");
+    print('✅ Environment variables loaded successfully');
+  } catch (e) {
+    print('⚠️ Could not load .env file: $e');
+  }
+  
+  // Initialize Gemini with the API key from .env
+  try {
+    final geminiKey = dotenv.env['GEMINI_API_KEY'] ?? '';
+    if (geminiKey.isNotEmpty) {
+      Gemini.init(apiKey: geminiKey);
+      print('✅ Gemini API initialized successfully');
+    } else {
+      print('⚠️ GEMINI_API_KEY not found in .env file');
+    }
+  } catch (e) {
+    print('⚠️ Gemini API initialization failed: $e');
+    print('📌 Image analysis and embeddings will be unavailable.');
+  }
+
   runApp(const MyApp());
 }
 
@@ -166,74 +247,108 @@ class _ChatScreenState extends State<ChatScreen> {
   List<Map<String, dynamic>> filteredDocuments = [];
   List<List<num>> documentVectors = [];
 
-  final speechToText = googleSpeech.SpeechToText.viaServiceAccount(
-      ServiceAccount.fromString(r'''
-      {
-      "type": ".....",
-      "project_id": "..........",
-      "private_key_id": ".........",
-      "private_key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n",
-      "client_email": "............",
-      "client_id": "......",
-      "auth_uri": "......",
-      "token_uri": ".......",
-      "auth_provider_x509_cert_url": ".......",
-      "client_x509_cert_url": "......",
-      "universe_domain": "....."
-      }
-      '''));
+  // FREE Speech-to-Text Service (uses device/browser native API)
+  final stt.SpeechToText _speechToText = stt.SpeechToText();
+  bool _speechEnabled = false;
 
-  final translator = Translation(
-      apiKey: 'YOUR_GOOGLE_TRANSLATE_API_KEY');
+  // FREE Translation Service (no API key needed)
+  final GoogleTranslator translator = GoogleTranslator();
+
+  // FREE Text-to-Speech Service (uses device native voice)
+  final FlutterTts _flutterTts = FlutterTts();
+
+  // Flag to track if APIs are configured
+  bool _areApisConfigured = true; // All free services work by default!
+  bool _isLoadingEmbeddings = true; // Track embedding generation status
 
   @override
   void initState() {
     super.initState();
-    _initializeApp();
+    // Defer heavy initialization until after first frame
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _initializeApp();
+    });
   }
 
   Future<void> _initializeApp() async {
-    // Load JSON file from assets
-    final jsonString = await DefaultAssetBundle.of(context).loadString(
-        'assets/train.json');
-    documents = List<Map<String, dynamic>>.from(json.decode(jsonString));
-    filteredDocuments =
-        documents.where((doc) =>
-        doc.containsKey('Description') &&
-            doc['Description'] != null).toList();
-    // print(documents);
-
-
-    // Generate embeddings for each document using Gemini
-    documentVectors = await Future.wait(filteredDocuments.map((doc) async {
-      // print(doc);
-      // print("Description: ${doc['Description']}");
-      try {
-        final embedding = await _embedTextToVector(doc['Description']);
-        return embedding;
-      } catch (e) {
-        return <double>[]; // Handle errors gracefully
+    // Initialize FREE speech-to-text service
+    try {
+      _speechEnabled = await _speechToText.initialize(
+        onError: (error) => print('Speech recognition error: $error'),
+        onStatus: (status) => print('Speech recognition status: $status'),
+      );
+      if (_speechEnabled) {
+        print('✅ Speech-to-Text initialized (FREE - no API key needed)');
       }
-    }).toList());
+    } catch (e) {
+      print('⚠️ Speech-to-Text initialization failed: $e');
+      _speechEnabled = false;
+    }
 
+    // Initialize FREE text-to-speech service
+    try {
+      await _flutterTts.setLanguage('en-US');
+      await _flutterTts.setSpeechRate(0.5);
+      await _flutterTts.setVolume(1.0);
+      await _flutterTts.setPitch(1.0);
+      print('✅ Text-to-Speech initialized (FREE - uses device voice)');
+    } catch (e) {
+      print('⚠️ Text-to-Speech initialization failed: $e');
+    }
 
+    print('✅ Translation service ready (FREE - no API key needed)');
 
-
+    // Remove splash screen immediately
     FlutterNativeSplash.remove();
+    
+    // Load embeddings in background without blocking UI
+    _loadEmbeddings();
+  }
 
-    //Initialize Google TTS with the access token
-    TtsGoogle.init(
-      apiKey: "YOUR_API_KEY",
-      withLogs: true,
-    );
+  Future<void> _loadEmbeddings() async {
+    setState(() {
+      _isLoadingEmbeddings = true;
+    });
+    
+    try {
+      final jsonString = await DefaultAssetBundle.of(context).loadString(
+          'assets/train.json');
+      
+      // Parse JSON in background isolate to prevent UI freeze
+      documents = await compute(_parseJsonInIsolate, jsonString);
+      
+      filteredDocuments = documents.where((doc) =>
+          doc.containsKey('Description') &&
+          doc['Description'] != null).toList();
+
+      print('📚 Loaded ${filteredDocuments.length} legal documents (keyword matching enabled)');
+      
+      // Skip embedding generation - using keyword matching instead
+      // This makes the app load instantly without API calls
+      documentVectors = []; // Not needed for keyword matching
+        
+      setState(() {
+        _isLoadingEmbeddings = false;
+      });
+      print('✅ Legal database ready - using fast keyword search');
+    } catch (e) {
+      print('⚠️ Warning: Could not load train.json: $e');
+      print('📌 The app will run but legal document retrieval will be limited.');
+      setState(() {
+        documents = [];
+        filteredDocuments = [];
+        documentVectors = [];
+        _isLoadingEmbeddings = false;
+      });
+    }
   }
 
   Future<String> translateText(String text, String targetLanguage) async {
     try {
-      final response = await translator.translate(
-          text: text, to: targetLanguage);
-      return response.translatedText;
+      final translation = await translator.translate(text, to: targetLanguage);
+      return translation.text;
     } catch (e) {
+      print('Translation error: $e');
       return text;
     }
   }
@@ -243,20 +358,58 @@ class _ChatScreenState extends State<ChatScreen> {
       return 'en';
     }
     try {
-      final response = await translator.detectLang(text: text);
-      return response.detectedSourceLanguage;
+      // Simple language detection based on character ranges
+      if (text.contains(RegExp(r'[\u0900-\u097F]'))) return 'hi'; // Hindi
+      if (text.contains(RegExp(r'[\u0B80-\u0BFF]'))) return 'ta'; // Tamil
+      if (text.contains(RegExp(r'[\u0B00-\u0B7F]'))) return 'or'; // Oriya
+      if (text.contains(RegExp(r'[\u0A80-\u0AFF]'))) return 'gu'; // Gujarati
+      return 'en'; // Default to English
     } catch (e) {
+      print('Language detection error: $e');
       return 'en';
     }
   }
 
+  bool _isLegalQuery(String text) {
+    // Remove common greetings and casual messages
+    final lowerText = text.toLowerCase().trim();
+    
+    // Ignore very short messages
+    if (lowerText.length < 5) return false;
+    
+    // Ignore common greetings
+    final casualPhrases = ['hi', 'hello', 'hey', 'thanks', 'thank you', 'ok', 'okay', 'bye'];
+    if (casualPhrases.contains(lowerText)) return false;
+    
+    // Check for legal keywords
+    final legalKeywords = [
+      'law', 'legal', 'crime', 'offense', 'section', 'ipc', 'bns',
+      'harassment', 'assault', 'violence', 'abuse', 'threat', 'rape',
+      'theft', 'fraud', 'complaint', 'fir', 'police', 'court',
+      'rights', 'arrest', 'bail', 'punishment', 'fine', 'imprisonment'
+    ];
+    
+    return legalKeywords.any((keyword) => lowerText.contains(keyword));
+  }
+
   Future<void> _sendMessage(String prompt) async {
+    if (_isLoadingEmbeddings) {
+      // Show loading message if embeddings not ready
+      setState(() {
+        _messages.add({
+          'sender': 'bot',
+          'text': 'Please wait, I\'m still loading legal database... This will only take a moment.',
+          'language': 'en',
+        });
+      });
+      return;
+    }
+    
     final sourceLanguage = await detectLanguage(prompt);
 
     final translatedPrompt = sourceLanguage != 'en'
         ? await translateText(prompt, 'en')
         : prompt;
-
 
     String extractedText = '';
     if (_selectedImage != null) {
@@ -272,6 +425,27 @@ class _ChatScreenState extends State<ChatScreen> {
       _selectedImage = null;
     });
 
+    // Check if it's a legal query
+    final isLegal = _isLegalQuery(translatedPrompt) || extractedText.isNotEmpty;
+    
+    if (!isLegal) {
+      // Handle casual conversation
+      final casualResponse = sourceLanguage != 'en'
+          ? await translateText(
+              "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters, laws, and guidance. Please ask me about any legal issue you're facing.",
+              sourceLanguage)
+          : "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters, laws, and guidance. Please ask me about any legal issue you're facing.";
+      
+      setState(() {
+        _messages.add({
+          'sender': 'bot',
+          'text': casualResponse,
+          'language': sourceLanguage,
+        });
+      });
+      return;
+    }
+
     setState(() {
       _messages.add({'sender': 'bot', 'text': "Generating Response...."});
     });
@@ -285,38 +459,33 @@ class _ChatScreenState extends State<ChatScreen> {
 
 
     final customInstr = '''
-    You are an expert in analyzing and providing actionable insights based on legal contexts. Your task is to identify the relevant laws under the Bharatiya Nyaya Sanhita (BNS) and the Indian Penal Code (IPC), explain them in simple terms, and, if applicable, provide detailed guidance for filing a case.
+    You are a concise legal advisor. Provide SHORT, actionable guidance using ONLY the matching laws provided below.
 
-       Task:
-      1. Applicable Laws:
-         - Identify the relevant sections under BNS and IPC that address the situation.
-         - Provide the name and section of the law.(explain the law statement in detailed way to the)
-         - Summarize the offense or legal provision in simple terms, ensuring clarity for non-legal audiences.
-         - Specify whether the offense is "Cognizable" or "Non-Cognizable."
-         - State the punishments clearly, including imprisonment terms, fines, or other penalties.
+    CRITICAL RULES:
+    - Keep response under 200 words
+    - Use ONLY laws from "Matching laws" section - DO NOT add other sections
+    - Simple text only, NO special characters
+    - Use dashes (-) for bullets
+
+    Provide ONLY:
+    
+    1. APPLICABLE LAWS (2-3 sections max from matching laws):
+       - Section name and brief description
+       - Punishment (one line each)
       
-      2. Filing a Complaint (If Applicable):
-         - Provide a step-by-step guide for filing a legal complaint.
-         - Include necessary details such as where to report, what information/documents to prepare, and whom to contact.
-         - Provide specific links and helpline numbers, especially for cases involving women, minors, or heinous crimes.
-           - Example Resources:
-             - National Commission for Women (NCW): Visit [NCW Website](https://ncw.nic.in) or call 1091.
-             - Tamil Nadu Helpline: Call 1098 for immediate assistance.
-             - State-wise helpline directory: [State Helpline Directory](https://wcd.nic.in/).
+    2. FILE COMPLAINT:
+       - Go to nearest police station or women's cell
+       - File FIR with incident details
       
-      3. Actionable Summary:
-         - Offer actionable recommendations for safety measures, preserving evidence, and seeking justice.
-         - Provide links to legal aid organizations and non-profits for additional support.
-         - Ensure that all guidance is specific, concise, and prioritized.
+    3. HELPLINES:
+       - Women Helpline: 181
+       - Police: 112
+       - NCW: 1091
       
-       Important Guidelines:
-      - Avoid disclaimers or generic explanations about incomplete information.
-      - Ensure punishments and penalties provided are accurate and up-to-date as per Indian law.
-      - Format the response clearly, using bullet points or numbered lists for ease of understanding.
-      - Include helpline details for cases involving women, children, or heinous crimes.''';
+    Be brief and direct. Use matching laws provided below.''';
 
 
-    final inputToDeepseek = '''
+    final inputToGemini = '''
     
     $customInstr
         
@@ -327,56 +496,45 @@ class _ChatScreenState extends State<ChatScreen> {
     $bestMatch
     ''';
 
-    final response = await _sendMessageDeepseek(inputToDeepseek);
+    final response = await _sendMessageToGemini(inputToGemini);
 
-
-
-
-    final cleanedResponse = response.replaceAll(RegExp(r'[\*#]'), '');
-
-
+    // Comprehensive markdown and formatting cleanup (in isolate)
+    final cleanedResponse = await compute(_cleanResponseInIsolate, response);
 
     final finalResponse = sourceLanguage != 'en'
-        ? await translateText(
-        cleanedResponse, sourceLanguage) //substring(0,100)
-        : response;
-
-
-    //final cleanedResponse = finalResponse.replaceAll(RegExp(r'[\*#]'), '');
+        ? await translateText(cleanedResponse, sourceLanguage)
+        : cleanedResponse;
 
     setState(() {
       _messages.removeLast();
     });
 
     setState(() {
-      _messages.add({'sender': 'bot', 'text': finalResponse});
+      _messages.add({
+        'sender': 'bot',
+        'text': finalResponse,
+        'language': sourceLanguage,
+        'cleanedText': cleanedResponse, // Store cleaned English version for TTS
+      });
     });
 
-    texttoVoice(cleanedResponse, sourceLanguage);
+    // TTS removed - will be triggered by speaker icon
   }
 
   Future<void> texttoVoice(String s, String lang) async {
-    final voicesResponse = await TtsGoogle.getVoices();
-
-    //Print all available voices
-
-    //Pick an English Voice
-    final voice = voicesResponse.voices
-        .where((element) => element.locale.code.startsWith("$lang-"))
-        .toList(growable: false)
-        .first;
-
-    final ttsParams = TtsParamsGoogle(
-      voice: voice,
-      audioFormat: AudioOutputFormatGoogle.mp3,
-      text: s,
-    );
-
-    final ttsResponse = await TtsGoogle.convertTts(ttsParams);
-
-    final audioBytes = ttsResponse.audio.buffer.asUint8List();
-
-    await player.play(BytesSource(audioBytes));
+    try {
+      // Set language for TTS
+      String ttsLang = lang;
+      if (lang == 'hi') ttsLang = 'hi-IN';
+      else if (lang == 'ta') ttsLang = 'ta-IN';
+      else if (lang == 'gu') ttsLang = 'gu-IN';
+      else ttsLang = 'en-US';
+      
+      await _flutterTts.setLanguage(ttsLang);
+      await _flutterTts.speak(s);
+    } catch (e) {
+      print('Text-to-Speech error: $e');
+    }
   }
 
   Future<String> _sendImageToGemini(File image) async {
@@ -427,19 +585,24 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<List<num>> _embedTextToVector(String text) async {
-    int maxTries = 10;
+    int maxTries = 3; // Reduced from 10 to 3 for faster failure
     while (maxTries > 0) {
       try {
-        final response = await Gemini.instance.embedContent(text);
+        final response = await Gemini.instance.embedContent(text).timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {
+            throw TimeoutException('Embedding request timed out');
+          },
+        );
         return response!;
-      }
-      catch (error) {
+      } catch (error) {
         maxTries = maxTries - 1;
+        if (maxTries == 0) {
+          print('⚠️ Failed to generate embedding after 3 attempts: $error');
+        }
       }
     }
-    //print("Hi");
     return [];
-    // print(response);
   }
 
   Future<void> _selectImage() async {
@@ -461,107 +624,114 @@ class _ChatScreenState extends State<ChatScreen> {
     });
   }
 
-  // Cosine similarity function
-  double _cosineSimilarity(List<num> vec1, List<num> vec2) {
-    double dotProduct = 0.0;
-    double normA = 0.0;
-    double normB = 0.0;
-
-    for (int i = 0; i < vec1.length; i++) {
-      dotProduct += vec1[i] * vec2[i];
-      normA += vec1[i] * vec1[i];
-      normB += vec2[i] * vec2[i];
-    }
-
-    normA = sqrt(normA);
-    normB = sqrt(normB);
-
-    if (normA == 0.0 || normB == 0.0) {
-      return 0.0;
-    }
-
-    return dotProduct / (normA * normB);
-  }
-
-  // Find the best match document using cosine similarity
+  // Find the best match document using keyword matching (fast, no API calls)
   Future<String> _getBestMatchingDocument(String query) async {
-    final queryVector = await _embedTextToVector(query);
-
-    double highestSimilarity = -10000;
-    double sHighestsimilarity = -10000;
-    int bestMatchIndex = -1;
-    int sBestmatchindex = -1;
-    int tBestmatchindex = -1;
-
-
-    for (int i = 1; i < documentVectors.length; i++) {
-      if (documentVectors[i].isEmpty) {
-        continue;
-      }
-      double similarity = _cosineSimilarity(queryVector, documentVectors[i]);
-      if (similarity > highestSimilarity) {
-        sHighestsimilarity = highestSimilarity;
-        highestSimilarity = similarity;
-        tBestmatchindex = sBestmatchindex;
-        sBestmatchindex = bestMatchIndex;
-        bestMatchIndex = i;
-      }
-      else if (similarity > sHighestsimilarity) {
-        sHighestsimilarity = similarity;
-        tBestmatchindex = sBestmatchindex;
-        sBestmatchindex = i;
-      }
-      else if (similarity > sHighestsimilarity) {
-        tBestmatchindex = i;
-      }
+    if (filteredDocuments.isEmpty) {
+      return 'No legal documents available. Please check the configuration.';
     }
 
-    // print("Best match $bestMatchIndex");
+    try {
+      // Keyword-based matching - fast and no API calls!
+      final queryLower = query.toLowerCase();
+      
+      // Extract section numbers from query (e.g., "section 71", "sec 71", "71")
+      final sectionPattern = RegExp(r'\b(?:section|sec\.?)\s*(\d+)\b|\b(\d+)\b');
+      final matches = sectionPattern.allMatches(queryLower);
+      final sectionNumbers = <String>[];
+      
+      for (var match in matches) {
+        final sectionNum = match.group(1) ?? match.group(2);
+        if (sectionNum != null && sectionNum.isNotEmpty) {
+          sectionNumbers.add(sectionNum);
+        }
+      }
+      
+      final keywords = queryLower.split(RegExp(r'\s+'));
+      
+      // Score each document based on keyword matches
+      final List<MapEntry<int, int>> scoredDocs = [];
+      
+      for (int i = 0; i < filteredDocuments.length; i++) {
+        final doc = filteredDocuments[i];
+        final bnsSection = (doc['Section in BNS'] ?? '').toString().toLowerCase();
+        final ipcSection = (doc['Section in IPC'] ?? '').toString().toLowerCase();
+        final description = (doc['Description'] ?? '').toString().toLowerCase();
+        final docText = '$bnsSection $ipcSection $description';
+        
+        int score = 0;
+        
+        // Check for exact section number matches (HIGHEST priority)
+        for (var sectionNum in sectionNumbers) {
+          // Direct section number match in BNS or IPC
+          if (bnsSection.contains('sec. $sectionNum') || 
+              bnsSection.contains('section $sectionNum') ||
+              bnsSection == 'sec. $sectionNum' ||
+              ipcSection.contains(sectionNum)) {
+            score += 1000; // Very high score for exact section match
+            break; // Found exact match, no need to continue
+          }
+        }
+        
+        // Regular keyword matching
+        for (var keyword in keywords) {
+          if (keyword.length > 2) { // Ignore short words like "is", "in"
+            if (docText.contains(keyword)) {
+              score += keyword.length; // Longer keywords = higher score
+            }
+          }
+        }
+        
+        // Check for exact phrase matches
+        if (score < 1000 && docText.contains(queryLower)) {
+          score += 50;
+        }
+        
+        if (score > 0) {
+          scoredDocs.add(MapEntry(i, score));
+        }
+      }
+      
+      // Sort by score descending
+      scoredDocs.sort((a, b) => b.value.compareTo(a.value));
+      
+      // Get top 3 matches
+      final topMatches = scoredDocs.take(3);
 
-    if (bestMatchIndex != -1) {
-      return "${filteredDocuments[bestMatchIndex]}\n${filteredDocuments[sBestmatchindex]}\n${filteredDocuments[tBestmatchindex]}"; // Return the best matching document text
-    } else {
-      return "Not found";
+      // Format the results
+      final StringBuffer result = StringBuffer();
+      for (var match in topMatches) {
+        final doc = filteredDocuments[match.key];
+        result.writeln('Section: ${doc['Section in BNS']}');
+        result.writeln('Description: ${doc['Description']}');
+        result.writeln('IPC Equivalent: ${doc['Section in IPC']}');
+        result.writeln('---');
+      }
+
+      return result.isEmpty
+          ? 'No relevant legal sections found for your query.'
+          : result.toString();
+    } catch (e) {
+      print('Error in document matching: $e');
+      return 'Error retrieving legal information.';
     }
   }
 
-  Future<String> _sendMessageDeepseek(String text) async {
+  Future<String> _sendMessageToGemini(String text) async {
     try {
-      // Get the API key from dart-define or use the hardcoded value as fallback
-      final apiKey = const String.fromEnvironment('DEEPSEEK_API_KEY',
-          defaultValue: 'YOUR_API_KEY');
-
-      // Create DeepSeek API URL and headers
-      final url = Uri.parse('https://api.deepseek.com/v1/chat/completions');
-      final headers = {
-        'Content-Type': 'application/json',
-        'Authorization': 'Bearer $apiKey',
-      };
-
-      // Prepare request body
-      final body = jsonEncode({
-        'model': 'deepseek-chat',
-        'messages': [
-          {
-            'role': 'system',
-            'content': text
-          }
-        ],
-        'temperature': 0.7,
-        'max_tokens': 1000
-      });
-
-      // Make HTTP request
-      final response = await http.post(url, headers: headers, body: body);
-
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        return data['choices'][0]['message']['content'];
-      } else {
-        return 'Error: Failed to get response from DeepSeek API';
+      // Use Gemini's text generation API for legal advice
+      final result = await Gemini.instance.text(text);
+      
+      if (result?.content?.parts?.isNotEmpty ?? false) {
+        final textPart = result!.content!.parts!.first;
+        if (textPart is TextPart) {
+          return textPart.text;
+        }
       }
-    } on Exception catch (error) {
-      return "Deepseek Error: $error";
+      
+      return 'Error: Unable to generate response from Gemini';
+    } catch (error) {
+      print('Gemini Error: $error');
+      return "Error: Failed to get response from Gemini. Please check your API key and try again.";
     }
   }
 
@@ -571,74 +741,50 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> transcribe(String filePath) async {
-    final config = googleSpeech.RecognitionConfig(
-        encoding: googleSpeech.AudioEncoding.LINEAR16,
-        model: googleSpeech.RecognitionModel.basic,
-        enableAutomaticPunctuation: true,
-        sampleRateHertz: 16000,
-        languageCode: 'en-US');
-
-    final audio = await File(filePath).readAsBytes();
-    final response = await speechToText.recognize(config, audio);
-
-    final transcript = response.results
-        .map((result) => result.alternatives.first.transcript)
-        .join('\n');
-
-    setState(() {
-      _controller.text = transcript;
-    });
+    // Note: speech_to_text works with live microphone, not audio files
+    // The recording itself will be transcribed in real-time during _startRecording
+    print('Transcription handled during recording');
   }
 
   Future<void> _startRecording() async {
+    if (!_speechEnabled) {
+      print('Speech recognition not available');
+      return;
+    }
+
     if (await _record.hasPermission()) {
-      Directory appDir = await getApplicationDocumentsDirectory();
-      String filePath = '${appDir.path}/recorded_audio_${DateTime.now().millisecondsSinceEpoch}.m4a';
-
-      await _record.start(
-        RecordConfig(encoder: AudioEncoder.aacLc, bitRate: 128000, sampleRate: 44100),
-        path: filePath,
-      );
-
       setState(() {
         isRecording = true;
+        _controller.text = ''; // Clear previous text
       });
 
-    } else {
+      // Start live speech recognition
+      await _speechToText.listen(
+        onResult: (result) {
+          setState(() {
+            _controller.text = result.recognizedWords;
+          });
+        },
+        listenFor: Duration(seconds: 30),
+        pauseFor: Duration(seconds: 3),
+        partialResults: true,
+        listenMode: stt.ListenMode.confirmation,
+      );
     }
   }
 
   Future<void> _stopRecording() async {
-  String? tempPath = await _record.stop(); // Stop recording
-  if (tempPath != null) {
-    // Get a directory on your laptop (Documents folder)
-    Directory downloadsDir = Directory('/storage/emulated/0/Download');
-    String newPath = '${downloadsDir.path}/recorded_audio_${DateTime.now().millisecondsSinceEpoch}.m4a';
-
-    // Copy the recorded file to the new path
-    File recordedFile = File(tempPath);
-    await recordedFile.copy(newPath);
-
+    if (_speechToText.isListening) {
+      await _speechToText.stop();
+    }
+    
     setState(() {
-      _messages.add({'sender': 'user', 'path': newPath});
       isRecording = false;
     });
 
-
-    // Show "Generating result..." message
-    setState(() {
-      _messages.add({'sender': 'bot', 'text': "Generating result..."});
-    });
-
-    // Simulate processing before bot replies with an audio
-    Future.delayed(const Duration(seconds: 5), () {
-      setState(() {
-        _messages.removeWhere((msg) => msg['text'] == "Generating result...");
-        _messages.add({'sender': 'bot', 'path': 'mal.m4a'});
-      });
-    });
+    // If text was recognized, it's already in _controller.text
+    // User can now click send to process it
   }
-}
 
 
 
@@ -698,6 +844,81 @@ Widget build(BuildContext context) {
     ),
     body: Column(
       children: [
+        // Loading Embeddings Banner
+        if (_isLoadingEmbeddings)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            color: Colors.blue[900],
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'Loading legal database... You can start typing, queries will be processed shortly.',
+                    style: TextStyle(color: Colors.white, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        // API Configuration Warning Banner
+        if (!_areApisConfigured)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12),
+            color: Colors.orange[900],
+            child: Row(
+              children: [
+                const Icon(Icons.warning, color: Colors.white, size: 20),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'APIs not configured. Voice & translation features limited.',
+                    style: TextStyle(color: Colors.white, fontSize: 12),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () {
+                    // You could show a dialog with setup instructions
+                    showDialog(
+                      context: context,
+                      builder: (context) => AlertDialog(
+                        title: const Text('API Configuration Required'),
+                        content: const Text(
+                          'To enable all features, please configure:\n\n'
+                          '1. Gemini API Key\n'
+                          '2. Google Cloud Service Account\n'
+                          '3. Google Translate API Key\n'
+                          '4. Google TTS API Key\n'
+                          '5. DeepSeek API Key\n\n'
+                          'See API_KEYS_SETUP.md for instructions.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(context),
+                            child: const Text('OK'),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  child: const Text(
+                    'INFO',
+                    style: TextStyle(color: Colors.white),
+                  ),
+                ),
+              ],
+            ),
+          ),
         if (isRecording) const CustomRecordingWaveWidget(), // Show recording animation
         Expanded(
           child: ListView.builder(
@@ -731,9 +952,60 @@ Widget build(BuildContext context) {
                           fit: BoxFit.cover,
                         ),
                       if (message['text'] != null)
-                        Text(
-                          message['text'],
-                          style: const TextStyle(color: Colors.white),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            SelectableText(
+                              message['text'],
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 15,
+                                height: 1.5,
+                                letterSpacing: 0.2,
+                              ),
+                            ),
+                            // Add speaker icon for bot messages
+                            if (message['sender'] == 'bot' && message['text'] != "Generating Response....")
+                              Padding(
+                                padding: const EdgeInsets.only(top: 8.0),
+                                child: Row(
+                                  children: [
+                                    InkWell(
+                                      onTap: () {
+                                        final textToSpeak = message['cleanedText'] ?? message['text'];
+                                        final lang = message['language'] ?? 'en';
+                                        texttoVoice(textToSpeak, lang);
+                                      },
+                                      child: Container(
+                                        padding: const EdgeInsets.all(8),
+                                        decoration: BoxDecoration(
+                                          color: Colors.blue[700],
+                                          borderRadius: BorderRadius.circular(20),
+                                        ),
+                                        child: const Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Icon(
+                                              Icons.volume_up,
+                                              color: Colors.white,
+                                              size: 20,
+                                            ),
+                                            SizedBox(width: 5),
+                                            Text(
+                                              'Listen',
+                                              style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                          ],
                         ),
                       if (message['path'] != null) // Display audio messages
                         GestureDetector(
