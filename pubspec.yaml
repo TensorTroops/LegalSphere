@@ -48,19 +48,18 @@ flutter:
   uses-material-design: true
 
   assets:
-    - assets/
-    - assets/mal.m4a
+    - assets/train.json
     - assets/Logo.png
+    - assets/Logo_inv.png
     - .env
-    - .env # For storing sensitive API keys
 
 flutter_native_splash:
   color: "#ffffff"
-  image: assets/LogoTitle.png
+  image: assets/Logo.png
 
   android_12:
     color: "#ffffff"
-    image: assets/LogoTitle.png
+    image: assets/Logo.png
 
 flutter_launcher_icons:
   android: true
