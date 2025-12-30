@@ -105,6 +105,7 @@ class _ChatScreenState extends State<ChatScreen> {
   bool isRecording = false;
   File? _selectedImage;
   bool _isLoadingDocuments = true;
+  bool _isSending = false; // Track if message is being sent
 
   @override
   void initState() {
@@ -169,27 +170,72 @@ class _ChatScreenState extends State<ChatScreen> {
       ));
       return;
     }
-    
-    final sourceLanguage = await _speechService.detectLanguage(prompt);
-    final translatedPrompt = sourceLanguage != 'en'
-        ? await _speechService.translateText(prompt, 'en')
-        : prompt;
 
-    String extractedText = '';
-    if (_selectedImage != null) {
-      extractedText = await _legalService.analyzeImage(_selectedImage!);
-    }
+    // Set loading state immediately
+    setState(() {
+      _isSending = true;
+    });
 
-    _addMessage(Message(
-      sender: 'user',
-      text: prompt,
-      image: _selectedImage,
-    ));
-    _selectedImage = null;
+    try {
+      final sourceLanguage = await _speechService.detectLanguage(prompt);
+      final translatedPrompt = sourceLanguage != 'en'
+          ? await _speechService.translateText(prompt, 'en')
+          : prompt;
+
+      String extractedText = '';
+      if (_selectedImage != null) {
+        extractedText = await _legalService.analyzeImage(_selectedImage!);
+      }
+
+      _addMessage(Message(
+        sender: 'user',
+        text: prompt,
+        image: _selectedImage,
+      ));
+      _selectedImage = null;
+
+      // Reset loading state after message is added to chat
+      setState(() {
+        _isSending = false;
+      });
 
     // Check for casual greetings/non-legal queries
     final queryLower = translatedPrompt.toLowerCase().trim();
     final casualPhrases = ['hi', 'hello', 'hey', 'thanks', 'thank you', 'ok', 'okay', 'bye', 'good morning', 'good evening', 'good night'];
+    
+    // Check for helpline number queries
+    if ((queryLower.contains('helpline') || queryLower.contains('help line') || queryLower.contains('emergency number')) && extractedText.isEmpty) {
+      final helplineResponse = '''Women's Safety Helpline Numbers in India:
+
+🆘 NATIONAL HELPLINES:
+• Women Helpline: 181
+• Police Emergency: 112
+• National Commission for Women (NCW): 1091
+• Women Helpline (Domestic Abuse): 181
+
+📱 STATE-SPECIFIC:
+• Tamil Nadu Women Helpline: 1098
+• Delhi Women Helpline: 181
+• Mumbai Women Helpline: 103
+
+🏥 OTHER IMPORTANT NUMBERS:
+• Childline (for children): 1098
+• Senior Citizen Helpline: 14567
+• Mental Health Helpline: 08046110007
+
+All these numbers are toll-free and available 24/7.''';
+      
+      final finalHelplineResponse = sourceLanguage != 'en'
+          ? await _speechService.translateText(helplineResponse, sourceLanguage)
+          : helplineResponse;
+      
+      _addMessage(Message(
+        sender: 'bot',
+        text: finalHelplineResponse,
+        language: sourceLanguage,
+      ));
+      return;
+    }
     
     if (casualPhrases.contains(queryLower) && extractedText.isEmpty) {
       final casualResponse = sourceLanguage != 'en'
@@ -234,6 +280,17 @@ class _ChatScreenState extends State<ChatScreen> {
       language: sourceLanguage,
       cleanedText: responseWithSections,
     ));
+    } catch (e) {
+      print('❌ Error sending message: $e');
+      setState(() {
+        _isSending = false;
+      });
+      _addMessage(const Message(
+        sender: 'bot',
+        text: 'Sorry, an error occurred. Please try again.',
+        language: 'en',
+      ));
+    }
   }
 
   String _buildPromptInstructions(String query, String imageContext) {
@@ -318,10 +375,13 @@ FORMAT YOUR RESPONSE:
 
 3. HELPLINES
 
-- Women Helpline: 181
-- Police: 112
-- NCW: 1091
-- Tamil Nadu: 1098
+CRITICAL - COPY THESE PHONE NUMBERS EXACTLY:
+- Women Helpline: 181 (NOT "Section" - this is a phone number!)
+- Police Emergency: 112 (NOT "Section" - this is a phone number!)
+- NCW (National Commission for Women): 1091 (NOT "Section" - this is a phone number!)
+- Tamil Nadu Women Helpline: 1098 (NOT "Section" - this is a phone number!)
+
+IMPORTANT: The numbers 181, 112, 1091, 1098 are PHONE NUMBERS, not section numbers. Always write them as numbers.
 
 DO NOT make up section numbers - use ONLY what's provided in matching laws below.''';
     }
@@ -583,8 +643,17 @@ DO NOT make up section numbers - use ONLY what's provided in matching laws below
                   onPressed: _handleMicButton,
                 ),
                 IconButton(
-                  icon: const Icon(Icons.send, color: Colors.white),
-                  onPressed: () {
+                  icon: _isSending 
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.send, color: Colors.white),
+                  onPressed: _isSending ? null : () {
                     if (_controller.text.isNotEmpty || _selectedImage != null) {
                       _sendMessage(_controller.text);
                       _controller.clear();

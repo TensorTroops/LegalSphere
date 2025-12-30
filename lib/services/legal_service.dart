@@ -65,14 +65,16 @@ class LegalService {
     try {
       final queryLower = query.toLowerCase();
       
-      final sectionPattern = RegExp(r'\b(?:section|sec\.?)\s*(\d+)\b|\b(\d+)\b');
+      // Extract section numbers - handle various formats
+      final sectionPattern = RegExp(r'\b(?:section|sec\.?|bns)\s*(\d+)', caseSensitive: false);
       final matches = sectionPattern.allMatches(queryLower);
       final sectionNumbers = <String>[];
       
       for (var match in matches) {
-        final sectionNum = match.group(1) ?? match.group(2);
+        final sectionNum = match.group(1);
         if (sectionNum != null && sectionNum.isNotEmpty) {
           sectionNumbers.add(sectionNum);
+          print('🔍 Looking for section: $sectionNum');
         }
       }
       
@@ -82,32 +84,35 @@ class LegalService {
       
       for (int i = 0; i < filteredDocuments.length; i++) {
         final doc = filteredDocuments[i];
-        final bnsSection = (doc['Section in BNS'] ?? '').toString().toLowerCase();
-        final ipcSection = (doc['Section in IPC'] ?? '').toString().toLowerCase();
-        final description = (doc['Description'] ?? '').toString().toLowerCase();
-        final docText = '$bnsSection $ipcSection $description';
+        final bnsSection = (doc['Section in BNS'] ?? '').toString();
+        final ipcSection = (doc['Section in IPC'] ?? '').toString();
+        final description = (doc['Description'] ?? '').toString();
         
         int score = 0;
         
+        // CRITICAL: Check for exact section number match (case-insensitive)
         for (var sectionNum in sectionNumbers) {
-          if (bnsSection.contains('sec. $sectionNum') || 
-              bnsSection.contains('section $sectionNum') ||
-              bnsSection == 'sec. $sectionNum' ||
-              ipcSection.contains(sectionNum)) {
-            score += 1000;
+          // Check if BNS section contains this number
+          // Pattern: "Sec. 71" or "Section 71" or "Sec.71"
+          final bnsPattern = RegExp(r'\bsec\.?\s*' + sectionNum + r'\b', caseSensitive: false);
+          
+          if (bnsPattern.hasMatch(bnsSection)) {
+            score += 10000; // VERY HIGH priority for exact section match
+            print('✅ Found exact match: ${doc['Section in BNS']} for section $sectionNum');
             break;
           }
         }
         
+        // Keyword matching (lower priority)
+        final docTextLower = '$bnsSection $ipcSection $description'.toLowerCase();
         for (var keyword in keywords) {
-          if (keyword.length > 2) {
-            if (docText.contains(keyword)) {
-              score += keyword.length;
-            }
+          if (keyword.length > 2 && docTextLower.contains(keyword)) {
+            score += keyword.length;
           }
         }
         
-        if (score < 1000 && docText.contains(queryLower)) {
+        // Full query match
+        if (score < 10000 && docTextLower.contains(queryLower)) {
           score += 50;
         }
         
