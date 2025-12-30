@@ -47,3 +47,4 @@ linux/
 .env
 .github/copilot-instructions.md
 macos/
+*.png

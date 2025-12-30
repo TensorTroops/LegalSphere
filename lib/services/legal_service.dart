@@ -39,16 +39,19 @@ class LegalService {
   bool isLegalQuery(String text) {
     final lowerText = text.toLowerCase().trim();
     
-    if (lowerText.length < 5) return false;
+    if (lowerText.length < 3) return false;
     
-    final casualPhrases = ['hi', 'hello', 'hey', 'thanks', 'thank you', 'ok', 'okay', 'bye'];
+    final casualPhrases = ['hi', 'hello', 'hey', 'thanks', 'thank you', 'ok', 'okay', 'bye', 'good'];
     if (casualPhrases.contains(lowerText)) return false;
     
     final legalKeywords = [
-      'law', 'legal', 'crime', 'offense', 'section', 'ipc', 'bns',
+      'law', 'legal', 'crime', 'offense', 'offence', 'section', 'ipc', 'bns',
       'harassment', 'assault', 'violence', 'abuse', 'threat', 'rape',
       'theft', 'fraud', 'complaint', 'fir', 'police', 'court',
-      'rights', 'arrest', 'bail', 'punishment', 'fine', 'imprisonment'
+      'rights', 'arrest', 'bail', 'punishment', 'fine', 'imprisonment',
+      'justice', 'attorney', 'lawyer', 'advocate', 'judge', 'trial',
+      'constitution', 'judiciary', 'act', 'statute', 'regulation',
+      'what is', 'explain', 'define', 'meaning', 'difference'
     ];
     
     return legalKeywords.any((keyword) => lowerText.contains(keyword));

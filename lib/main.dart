@@ -187,14 +187,16 @@ class _ChatScreenState extends State<ChatScreen> {
     ));
     _selectedImage = null;
 
-    final isLegal = _legalService.isLegalQuery(translatedPrompt) || extractedText.isNotEmpty;
+    // Check for casual greetings/non-legal queries
+    final queryLower = translatedPrompt.toLowerCase().trim();
+    final casualPhrases = ['hi', 'hello', 'hey', 'thanks', 'thank you', 'ok', 'okay', 'bye', 'good morning', 'good evening', 'good night'];
     
-    if (!isLegal) {
+    if (casualPhrases.contains(queryLower) && extractedText.isEmpty) {
       final casualResponse = sourceLanguage != 'en'
           ? await _speechService.translateText(
-              "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters.",
+              "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters, laws, and women's safety guidance. Please ask me any legal question.",
               sourceLanguage)
-          : "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters.";
+          : "Hello! I'm LegalSphere, your AI legal assistant. I can help you with Indian legal matters, laws, and women's safety guidance. Please ask me any legal question.";
       
       _addMessage(Message(
         sender: 'bot',
@@ -211,7 +213,7 @@ class _ChatScreenState extends State<ChatScreen> {
         : translatedPrompt;
 
     final bestMatch = await _legalService.getBestMatchingDocument(fullContext);
-    final customInstr = _buildPromptInstructions();
+    final customInstr = _buildPromptInstructions(translatedPrompt, extractedText);
     final inputToGemini = _buildGeminiInput(customInstr, extractedText, translatedPrompt, bestMatch);
 
     final response = await _legalService.generateResponse(inputToGemini);
@@ -234,31 +236,95 @@ class _ChatScreenState extends State<ChatScreen> {
     ));
   }
 
-  String _buildPromptInstructions() {
-    return '''
-    You are a legal advisor specializing in women's safety and Indian law.
-
-    CRITICAL - COPY EXACT SECTION NUMBERS:
-    - Each law has "BNS Section Number: Sec. XX"
-    - COPY THE EXACT TEXT (e.g., "Sec. 74", "Sec. 351")
-    - DO NOT write just "Section"
-
-    FORMAT:
-    1. APPLICABLE LAWS
-    - [Exact BNS section] - [Description]
-    - Punishment: [Details]
+  String _buildPromptInstructions(String query, String imageContext) {
+    final queryLower = query.toLowerCase();
     
-    2. FILE COMPLAINT
-    - Police station or women's cell
-    - File FIR with details
-    - Preserve evidence
+    // Detect if user is asking about a specific section
+    final isSpecificSectionQuery = RegExp(r'\b(?:section|sec\.?)\s*\d+\b').hasMatch(queryLower) ||
+                                    queryLower.contains('what is sec') ||
+                                    queryLower.contains('tell me about section');
     
-    3. HELPLINES
-    - Women Helpline: 181
-    - Police: 112
-    - NCW: 1091
-    - Tamil Nadu: 1098
-    ''';
+    // Detect if it's a general informational query
+    final isInformationalQuery = queryLower.contains('what is') || 
+                                  queryLower.contains('explain') || 
+                                  queryLower.contains('define') ||
+                                  queryLower.contains('meaning of') ||
+                                  queryLower.contains('tell me about') && !isSpecificSectionQuery;
+    
+    // Detect if it's a situation/incident query
+    final isSituationQuery = imageContext.isNotEmpty || 
+                             queryLower.contains('harassment') || 
+                             queryLower.contains('assault') || 
+                             queryLower.contains('violence') ||
+                             queryLower.contains('threat') ||
+                             queryLower.contains('abuse') ||
+                             queryLower.contains('rape') ||
+                             queryLower.contains('help me') ||
+                             queryLower.contains('file complaint') ||
+                             queryLower.contains('what should i do');
+    
+    if (isSpecificSectionQuery && !isSituationQuery) {
+      // For queries like "what is sec 17 in bns?" - return exact section from JSON
+      return '''
+You are a legal advisor. The user is asking about a specific law section.
+
+CRITICAL INSTRUCTIONS:
+- Use ONLY the data from "MATCHING LAWS" section below
+- Copy the BNS Section Number EXACTLY (e.g., "Sec. 17", "Sec. 74")  
+- Copy the Description EXACTLY as written in the matching laws
+- Copy the Punishment details EXACTLY as written
+
+FORMAT YOUR ANSWER:
+Section [exact number from matching laws] of the Bharatiya Nyaya Sanhita (BNS) defines: [exact description from matching laws]
+
+Punishment: [exact punishment details from matching laws]
+
+DO NOT add complaint filing steps or helplines unless explicitly asked.
+DO NOT make up information - use ONLY what's in the matching laws below.''';
+    } else if (isInformationalQuery && !isSituationQuery) {
+      // For queries like "what is BNS?" or "explain justice"
+      return '''
+You are a legal advisor. The user is asking for information.
+
+INSTRUCTIONS:
+- Answer directly and concisely (2-3 sentences)
+- Use simple language
+- If matching laws are relevant, you can reference them briefly
+- DO NOT add complaint procedures or helplines unless asked
+
+Keep the answer focused on exactly what the user asked.''';
+    } else {
+      // For situation/incident queries - full structured response
+      return '''
+You are a legal advisor specializing in women's safety and Indian law.
+
+CRITICAL INSTRUCTIONS:
+- Use EXACT data from "MATCHING LAWS" section below
+- Copy BNS Section Numbers EXACTLY (e.g., "Sec. 74", "Sec. 351")
+- Copy descriptions and punishments EXACTLY as written
+
+FORMAT YOUR RESPONSE:
+
+1. APPLICABLE LAWS
+
+- [Exact BNS section from matching laws] - [Exact description from matching laws]
+- Punishment: [Exact punishment from matching laws]
+
+2. FILE COMPLAINT
+
+- Go to nearest police station or women's cell
+- File FIR with incident details
+- Preserve evidence (photos, messages, witnesses)
+
+3. HELPLINES
+
+- Women Helpline: 181
+- Police: 112
+- NCW: 1091
+- Tamil Nadu: 1098
+
+DO NOT make up section numbers - use ONLY what's provided in matching laws below.''';
+    }
   }
 
   String _buildGeminiInput(String customInstr, String extractedText, String translatedPrompt, String bestMatch) {
